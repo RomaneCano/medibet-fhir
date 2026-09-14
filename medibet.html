@@ -945,7 +945,14 @@
        solde — un test de véracité ici recréditerait le freebet de bienvenue par erreur. */
     var current = typeof patch.balance==="number" ? patch.balance : FREEBET_WELCOME;
     patch.balance = Math.max(0, current+delta);
-    return (existing && existing._id) ? gameStore.update(existing._id, GAME_TYPE.patient, patch) : gameStore.create(GAME_TYPE.patient, patch);
+    /* Écriture optimiste dans live : le rafraîchissement FHIR n'a lieu que toutes les 7 s, et
+       sans ça l'en-tête afficherait l'ancien solde jusqu'au prochain tick — et deux deltas
+       rapprochés (débit d'une mise puis crédit d'un gain) partiraient de la même base
+       périmée, ce qui en perdrait un. */
+    live.patients[s] = patch;
+    return (existing && existing._id) ? gameStore.update(existing._id, GAME_TYPE.patient, patch) : gameStore.create(GAME_TYPE.patient, patch).then(function(newId){
+      if(newId && live.patients[s]) live.patients[s]._id = newId;
+    });
   }
   function patientBalance(name){
     var p = live.patients[slug(name)];
@@ -966,11 +973,20 @@
         return ref.set(data);
       });
     }
+    /* Report immédiat dans live (là aussi) : sinon la mise n'apparaît à l'écran qu'au
+       rafraîchissement suivant, jusqu'à 7 s plus tard, et le joueur croit son clic perdu. */
     var existing = live.paris[dossierId];
     if(existing){
-      return gameStore.update(existing._id, GAME_TYPE.pari, Object.assign({}, existing, { mises:(existing.mises||[]).concat([mise]) }));
+      var patched = Object.assign({}, existing, { mises:(existing.mises||[]).concat([mise]) });
+      live.paris[dossierId] = patched;
+      return gameStore.update(existing._id, GAME_TYPE.pari, patched);
     }
-    return gameStore.create(GAME_TYPE.pari, { dossierId:dossierId, pronostic:pronosticCode, cote:cote, mises:[mise], status:"ouvert" });
+    var fresh = { dossierId:dossierId, pronostic:pronosticCode, cote:cote, mises:[mise], status:"ouvert" };
+    live.paris[dossierId] = fresh;
+    return gameStore.create(GAME_TYPE.pari, fresh).then(function(newId){
+      if(newId && live.paris[dossierId]) live.paris[dossierId]._id = newId;
+      return newId;
+    });
   }
 
   function resolveDossier(dossierId, diagnosticCode, medecinName){
@@ -993,11 +1009,89 @@
     var dossier = live.dossiers[dossierId];
     var pari = live.paris[dossierId];
     var won = pari && pari.pronostic === diagnosticCode;
-    var p1 = gameStore.update(dossierId, GAME_TYPE.dossier, Object.assign({}, dossier, {
+    var dossierPatch = Object.assign({}, dossier, {
       status:"resolu", diagnostic:diagnosticCode, medecin:medecinName, resolvedAt:Date.now(), gagnant: !!won
-    }));
-    var p2 = pari ? gameStore.update(pari._id, GAME_TYPE.pari, Object.assign({}, pari, { status: won?"gagne":"perdu" })) : Promise.resolve();
+    });
+    var pariPatch = pari ? Object.assign({}, pari, { status: won?"gagne":"perdu" }) : null;
+    /* Report immédiat dans live : le règlement qui suit lit le statut du pari, et il ne
+       reviendrait qu'au prochain rafraîchissement (7 s) si on ne l'écrivait qu'au serveur. */
+    live.dossiers[dossierId] = dossierPatch;
+    if(pariPatch) live.paris[dossierId] = pariPatch;
+    var p1 = gameStore.update(dossierId, GAME_TYPE.dossier, dossierPatch);
+    var p2 = pariPatch ? gameStore.update(pari._id, GAME_TYPE.pari, pariPatch) : Promise.resolve();
     return Promise.all([p1,p2]);
+  }
+
+  /* ---------------- règlement des paris ----------------
+     Le diagnostic est posé par l'app Médecin : c'est elle qui écrit la résolution partagée
+     (dossier « resolu » + pari « gagne »/« perdu »). Côté Patient il reste donc une seule
+     chose à faire, et c'est précisément celle qui manquait : créditer le CoinPot du gain.
+
+     Contraintes qui dictent la forme de ce code :
+       - le dossier peut être résolu alors que l'app Patient est fermée, donc le crédit ne
+         peut pas dépendre d'un clic ni d'un évènement vu en direct ;
+       - chaque parieur (le patient et ses proches) encaisse sa propre mise depuis son
+         propre poste, donc l'accusé de paiement doit être par parieur, pas par pari ;
+       - un rechargement de page ne doit jamais repayer un gain déjà versé, donc l'accusé
+         vit dans le pari partagé (map payouts) et non en mémoire.
+     Une entrée payouts à 0 marque une mise perdante comme réglée : sans ça on la
+     réexaminerait à chaque tick pour rien. */
+  function recordPayout(pari, me, gain){
+    if(db){
+      var ref = db.doc("paris/"+pari.dossierId);
+      return ref.get().then(function(snap){
+        var obj = snap.exists ? snap.data() : pari;
+        var payouts = Object.assign({}, obj.payouts||{});
+        if(payouts[me]!=null) return false; // un autre poste a déjà inscrit ce paiement
+        payouts[me] = gain;
+        obj.payouts = payouts;
+        live.paris[pari.dossierId] = obj;
+        return ref.set(obj).then(function(){ return true; });
+      });
+    }
+    /* Relecture du pari juste avant d'écrire : un proche peut y avoir inscrit son propre
+       paiement entre-temps, et ce serveur n'offre ni ETag ni transaction — relire réduit
+       la fenêtre où deux postes s'écraseraient l'un l'autre. */
+    return fhirClient.listBasic().then(function(list){
+      var fresh = (list||[]).filter(function(r){ return r && r.id===pari._id; })[0];
+      var obj = fresh ? gsDecode(fresh) : pari;
+      var payouts = Object.assign({}, obj.payouts||{});
+      if(payouts[me]!=null) return false;
+      payouts[me] = gain;
+      obj.payouts = payouts;
+      live.paris[obj.dossierId||pari.dossierId] = obj;
+      return gameStore.update(pari._id, GAME_TYPE.pari, obj).then(function(){ return true; });
+    });
+  }
+
+  /* Crédite les gains de tous les paris déjà tranchés par le médecin et pas encore encaissés
+     par le joueur courant. Rejouable à volonté. Résout à true si au moins un gain est tombé
+     (l'appelant s'en sert pour les confettis et le son). */
+  function settleResolvedBets(){
+    if(!state.name) return Promise.resolve(false);
+    var me = slug(state.name);
+    var pending = Object.keys(live.paris).map(function(k){ return live.paris[k]; }).filter(function(pari){
+      if(!pari) return false;
+      if(!pari._id && !db) return false;
+      if(pari.status!=="gagne" && pari.status!=="perdu") return false; // le médecin n'a pas encore statué
+      if(pari.payouts && pari.payouts[me]!=null) return false;         // déjà encaissé
+      return (pari.mises||[]).some(function(m){ return slug(m.name)===me; });
+    });
+    if(!pending.length) return Promise.resolve(false);
+
+    return pending.reduce(function(chain, pari){
+      return chain.then(function(anyWin){
+        var stake = (pari.mises||[]).filter(function(m){ return slug(m.name)===me; })
+          .reduce(function(a,m){ return a+(m.montant||0); }, 0);
+        var gain = pari.status==="gagne" ? Math.round(stake*pari.cote) : 0;
+        return recordPayout(pari, me, gain).then(function(written){
+          if(!written || gain<=0) return anyWin;
+          /* La mise a été débitée au moment du pari : on ne recrédite donc que le gain brut
+             (mise × cote), pas la mise en plus. */
+          return adjustPatientBalance(state.name, gain).then(function(){ return true; });
+        });
+      });
+    }, Promise.resolve(false)).catch(function(){ return false; });
   }
 
   /* Crée un nouveau dossier à partir des symptômes auto-déclarés par le patient. */
@@ -1412,12 +1506,15 @@
     );
   }
   function resultLine(d, pari){
-    var mineBet = pari && (pari.mises||[]).filter(function(m){return m.name===state.name;})[0];
+    var mineBet = pari && (pari.mises||[]).filter(function(m){return slug(m.name)===slug(state.name||"");})[0];
     if(!mineBet) return '<span class="muted">Diagnostic posé : <b>'+esc(optLabel(d,d.diagnostic))+'</b></span>';
     var won = pari.pronostic === d.diagnostic;
-    var gain = won ? Math.round(mineBet.montant*pari.cote) : 0;
+    /* Afficher le gain réellement porté au compte quand il a été versé, plutôt qu'un montant
+       recalculé à l'affichage : les deux doivent raconter la même chose que le CoinPot. */
+    var paid = pari.payouts && pari.payouts[slug(state.name||"")];
+    var gain = paid!=null ? paid : (won ? Math.round(mineBet.montant*pari.cote) : 0);
     return '<div class="result-banner '+(won?"result-win":"result-lose")+'">'+
-      (won? "🎉 Gagné +"+gain+" 🪙 (pronostic "+esc(optLabel(d,pari.pronostic))+")"
+      (won? "🎉 Gagné +"+gain+" 🪙 (pronostic "+esc(optLabel(d,pari.pronostic))+")"+(paid!=null?"":" · encaissement en cours…")
           : "💀 Perdu -"+mineBet.montant+" 🪙, le vrai diagnostic était "+esc(optLabel(d,d.diagnostic)))+
       '</div>'+
       (won ? '<button class="btn btn-sm" data-appt="'+d.id+'" style="margin-top:8px;">📅 Récupérer mon rendez-vous de suivi</button>' : '');
@@ -1529,6 +1626,10 @@
         proches+
         fhirCheckUI+
         (resolved ? '<div class="result-banner">Diagnostic officiel posé par le Dr '+esc(d.medecin||"—")+' : <b>'+esc(optLabel(d,d.diagnostic))+'</b>'+(fhirFound?' <span class="faint">(confirmé via FHIR)</span>':"")+'</div>' : "")+
+        /* Le verdict de la mise (gagné +X 🪙 / perdu) n'apparaissait que dans la liste
+           d'accueil : sur l'écran du dossier, là où le joueur attend justement son résultat,
+           il ne lisait que le nom du diagnostic. */
+        (resolved && myBet ? '<div style="padding:0 20px 16px;">'+resultLine(d, pari)+'</div>' : "")+
       '</div>'+
       (pari && !resolved ? waitingBanner : "")
     );
@@ -1641,19 +1742,21 @@
         if(found){
           state.fhirCheck = state.fhirCheck || {};
           state.fhirCheck[dCheck.id] = found;
-          state.fhirCredited = state.fhirCredited || {};
           var pariHere = live.paris[dCheck.id];
-          var myBetHere = pariHere && (pariHere.mises||[]).filter(function(m){return m.name===state.name;})[0];
-          var wonHere = myBetHere && pariHere.pronostic===found.diagnostic;
-          if(myBetHere && !state.fhirCredited[dCheck.id]){
-            state.fhirCredited[dCheck.id] = true;
-            if(wonHere){
-              var gainHere = Math.round(myBetHere.montant*pariHere.cote);
-              adjustPatientBalance(state.name, gainHere);
-              confettiBurst(document.body, ["#ffb400","#ff4d5e","#b98bff","#34e2a1"]);
-            }
-          }
+          var myBetHere = pariHere && (pariHere.mises||[]).some(function(m){ return slug(m.name)===slug(state.name); });
+          var wonHere = pariHere && pariHere.pronostic===found.diagnostic;
           if(myBetHere && !wonHere) sfx.lose(); else sfx.win();
+          /* Le crédit n'est plus fait ici à la main : on écrit la résolution dans l'état
+             partagé (idempotent si l'app Médecin l'a déjà écrite), puis le règlement commun
+             encaisse. Avant, la résolution ne vivait qu'en mémoire — le dossier repassait
+             « en attente du médecin » au rechargement et le gain n'était jamais versé. */
+          resolveDossier(dCheck.id, found.diagnostic, found.medecin)
+            .then(settleResolvedBets)
+            .then(function(won){
+              if(won) confettiBurst(document.body, ["#ffb400","#ff4d5e","#b98bff","#34e2a1"]);
+              render();
+            })
+            .catch(function(){ render(); });
           render();
         } else {
           sfx.honk();
@@ -1703,10 +1806,16 @@
         return;
       }
       sfx.place();
+      t.disabled = true;
       fhirClient.getPatient(d2.patient.id, d2.patient.name).then(function(){
         return placeBet(d2.id, code, optCote(d2,code), state.name, montant, "patient");
       }).then(function(){
         return adjustPatientBalance(state.name, -montant);
+      }).then(function(){
+        render(); // affiche tout de suite la mise et le solde débité
+      }).catch(function(){
+        t.disabled = false;
+        alert("Impossible d'enregistrer la mise sur le serveur FHIR (voir la console FHIR).");
       });
       return;
     }
@@ -1720,8 +1829,14 @@
         return;
       }
       sfx.place();
+      t.disabled = true;
       placeBet(d3.id, pari.pronostic, pari.cote, state.name, montantJoin, state.role==="proche"?"proche":"patient").then(function(){
         return adjustPatientBalance(state.name, -montantJoin);
+      }).then(function(){
+        render(); // idem : la mise du proche doit apparaître au clic, pas 7 s plus tard
+      }).catch(function(){
+        t.disabled = false;
+        alert("Impossible d'enregistrer la mise sur le serveur FHIR (voir la console FHIR).");
       });
       return;
     }
@@ -1762,6 +1877,11 @@
     db.collection("paris").onSnapshot(function(snap){
       live.paris = {};
       snap.docs.forEach(function(doc){ live.paris[doc.id] = doc.data(); });
+      /* Même règlement que sur le chemin FHIR : c'est ici qu'arrive le statut posé par le
+         médecin, donc c'est ici qu'on encaisse. */
+      settleResolvedBets().then(function(won){
+        if(won){ sfx.win(); confettiBurst(document.body, ["#ffb400","#ff4d5e","#b98bff","#34e2a1"]); }
+      });
       render();
     }, function(){});
     db.collection("medecins").onSnapshot(function(snap){
@@ -1772,6 +1892,14 @@
     db.collection("trades").onSnapshot(function(snap){
       live.trades = {};
       snap.docs.forEach(function(doc){ live.trades[doc.id] = doc.data(); });
+      render();
+    }, function(){});
+    /* Les portefeuilles manquaient à l'abonnement : dans ce mode, patientBalance() retombait
+       donc éternellement sur le freebet de bienvenue, quels que soient les débits et crédits
+       réellement écrits. */
+    db.collection("patients").onSnapshot(function(snap){
+      live.patients = {};
+      snap.docs.forEach(function(doc){ live.patients[doc.id] = doc.data(); });
       render();
     }, function(){});
   }
@@ -1793,6 +1921,16 @@
         if(json===lastLiveJSON) return; // rien n'a changé, ne pas re-rendre (préserve les formulaires en cours)
         lastLiveJSON = json;
         live = buckets;
+        /* Avant tout affichage : encaisser les paris que le médecin vient de trancher. C'est
+           ce passage-là qui rend le gain effectif sans aucun clic du joueur. */
+        settleResolvedBets().then(function(won){
+          if(won){
+            sfx.win();
+            confettiBurst(document.body, ["#ffb400","#ff4d5e","#b98bff","#34e2a1"]);
+            lastLiveJSON = ""; // le solde et le pari ont changé : forcer le prochain tick à re-rendre
+            render();
+          }
+        });
         if(isEditingForm()) return; // un select/input est en cours d'usage : on attend la prochaine action pour rafraîchir l'affichage
         render();
       }).catch(function(){});
