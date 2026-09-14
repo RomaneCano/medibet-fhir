@@ -24,6 +24,8 @@ pour les équipes Patient et Médecin.
 ## Liens
 
 - Site public : https://romanecano.github.io/medibet-fhir/ (GitHub Pages, publié automatiquement à chaque push sur `master`)
+- Application **Patient** : https://romanecano.github.io/medibet-fhir/medibet.html (c'est aussi ce que sert la racine du site)
+- Application **Médecin** : https://romanecano.github.io/medibet-fhir/medibet-medecin.html
 - Suivi agile (cas d'usage, équipes, burndown) : https://romanecano.github.io/medibet-fhir/sprint-medibet.html
 - Dossier technique FHIR (ressources, attributs, chronologie des appels) :
   https://romanecano.github.io/medibet-fhir/fhir-medibet.html
@@ -47,6 +49,14 @@ sur `master` republie le site, sans build ni CLI. Comme Pages sert le dépôt so
 `/medibet-fhir/` et non à la racine du domaine, tous les liens internes doivent rester
 **relatifs** (voir `index.html`) ; un chemin en `/medibet.html` renverrait un 404. Le fichier
 `.nojekyll` désactive le traitement Jekyll, inutile ici.
+
+Les deux applications sont hébergées par ce même site, chacune dans un fichier autonome à la
+racine du dépôt : `medibet.html` (Patient) et `medibet-medecin.html` (Médecin). Aucune des deux
+n'a de dépendance à installer — tout est dans la page, et le seul appel réseau sortant est le
+serveur FHIR du TP en `https://`, donc rien n'est bloqué par le HTTPS de Pages. Elles restent
+déployées « séparément » au sens du TP : deux pages distinctes, sans code partagé, qui ne se
+parlent que par le serveur FHIR. `index.html` redirige la racine vers l'application Patient ;
+l'application Médecin s'ouvre par son URL directe.
 
 ## Lancer le projet en local
 
